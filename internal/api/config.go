@@ -21,6 +21,8 @@ func (a *API) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	ok(w, map[string]interface{}{
 		"config":       masked,
 		"sourcesTotal": total,
+		// sessions 当前有效登录会话数（设置页展示，只读）
+		"sessions": a.st.SessionCount(),
 	})
 }
 
@@ -48,8 +50,8 @@ func (a *API) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 		_, found := probe[k]
 		return found
 	}
+	old := a.st.Config()
 	if json.Unmarshal(raw, &probe) == nil {
-		old := a.st.Config()
 		if !hasKey("showTv") {
 			req.ShowTV = old.ShowTV
 		}
@@ -58,6 +60,10 @@ func (a *API) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 		}
 		if !hasKey("scrapeIntervalHours") {
 			req.ScrapeIntervalHours = old.ScrapeIntervalHours
+		}
+		// 登录有效期：0 是合法值（永久），绝不能因为"缺键"就当成 0
+		if !hasKey("sessionTTLHours") {
+			req.SessionTTLHours = old.SessionTTLHours
 		}
 	}
 	if req.CheckIntervalMinutes <= 0 {
@@ -74,6 +80,10 @@ func (a *API) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ScrapeIntervalHours < 0 || req.ScrapeIntervalHours > 8760 {
 		badRequest(w, "刮削同步间隔需在 0-8760 小时之间（0 = 关闭）")
+		return
+	}
+	if req.SessionTTLHours < 0 || req.SessionTTLHours > 8760 {
+		badRequest(w, "登录有效期需在 0-8760 小时之间（0 = 永久）")
 		return
 	}
 	if req.Port <= 0 || req.Port > 65535 {
@@ -99,6 +109,11 @@ func (a *API) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := a.st.Config()
 	a.sch.Reload(&cfg)
+	// 令牌被改掉 → 全部已签发会话立即失效。改令牌的语义本就包含「把所有人踢下线」，
+	// 否则旧会话（不依赖令牌）还能继续访问，等于换了个假密码。
+	if cfg.Token != old.Token {
+		_ = a.st.ClearSessions()
+	}
 	masked := cfg
 	masked.Token = "**"
 	ok(w, masked)

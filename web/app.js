@@ -6,30 +6,40 @@
 
   /* ---------- 工具 ---------- */
 
-  // 令牌同时写 localStorage 与 Cookie：
-  //   后台接口靠 X-Token 头；/tv 看片页是独立静态页（另有 /tvapi/*），
-  //   浏览器打开页面、加载脚本、video/hls 拉分片都加不了自定义头，只能靠 Cookie 带登录态。
-  //   两者键名一致（tm_token），路径根，30 天，SameSite=Lax（外站 iframe 不带，防 CSRF）。
-  const COOKIE_NAME = "tm_token";
-  const COOKIE_MAX_AGE = 30 * 24 * 3600;
-  function writeTokenCookie(v) {
-    try {
-      document.cookie = v
-        ? COOKIE_NAME + "=" + encodeURIComponent(v) + "; path=/; max-age=" + COOKIE_MAX_AGE + "; SameSite=Lax"
-        : COOKIE_NAME + "=; path=/; max-age=0; SameSite=Lax";
-    } catch (e) { /* Cookie 被浏览器禁掉时忽略，后台仍能靠 X-Token 工作 */ }
-  }
+  // 登录态 = **会话 ID**（s_ 开头，由 /api/login 签发），不再是原始访问令牌。
+  // 会话的有效期由后台「设置 → 登录有效期」决定（默认 6 小时，0 = 永久）。
+  //
+  // 为什么还要 Cookie：后台接口靠 X-Token 头，但浏览器打开 /tv/、加载 /tv/js/*.js、
+  // video/hls 拉分片这些请求加不了自定义头，只能靠 Cookie 带登录态。
+  // Cookie 由服务端 Set-Cookie 下发（HttpOnly，前端不再自己写），这里只存 localStorage。
+  const SESSION_PREFIX = "s_";
+
   const store = {
     get token() { return localStorage.getItem("tm_token") || ""; },
     set token(v) {
       v ? localStorage.setItem("tm_token", v) : localStorage.removeItem("tm_token");
-      writeTokenCookie(v || "");
     },
   };
-  // 老会话（或 Cookie 到期被清）时把 localStorage 里的令牌补写成 Cookie
-  function syncTokenCookie() { writeTokenCookie(store.token); }
+  // 是否会话令牌（老版本存的是原始令牌，升级后必须作废，否则绕过有效期）
+  function isSessionToken(v) { return !!v && v.indexOf(SESSION_PREFIX) === 0; }
 
   let loginGate = null; // 组件挂载后指向 needLogin ref
+  const loginExpired = ref(false); // 会话过期导致的 401，登录页要给出明确原因
+
+  // 登录：用访问令牌换会话。不走 api()——那个会带 X-Token 头，登录时还没有会话。
+  async function requestLogin(rawToken) {
+    const resp = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: rawToken }),
+    });
+    let data = {};
+    try { data = await resp.json(); } catch (e) { /* 非 JSON */ }
+    if (!resp.ok || data.code !== 0) {
+      throw new Error(data.msg || ("HTTP " + resp.status));
+    }
+    return data.data || {};
+  }
 
   async function api(method, path, body, isForm) {
     const opt = { method, headers: { "X-Token": store.token } };
@@ -43,8 +53,10 @@
     let data = {};
     try { data = await resp.json(); } catch (e) { /* 非 JSON */ }
     if (resp.status === 401) {
+      // 有会话却拿到 401 = 会话过期/被踢（改令牌会清空全部会话）
+      loginExpired.value = isSessionToken(store.token);
       if (loginGate) loginGate.value = true;
-      throw new Error("未授权，请输入访问令牌");
+      throw new Error(loginExpired.value ? "登录已过期，请重新登录" : "未授权，请输入访问令牌");
     }
     if (!resp.ok || data.code !== 0) {
       throw new Error(data.msg || ("HTTP " + resp.status));
@@ -1188,6 +1200,8 @@
             showTv: !!c.showTv,
             scrapeIntervalHours: Number(c.scrapeIntervalHours) || 0,
             allowLoopbackFetch: !!c.allowLoopbackFetch,
+            // 0 = 永久，是合法值：不能写成 `|| 0`，否则字段缺失时会被悄悄改成永久
+            sessionTTLHours: Number.isFinite(Number(c.sessionTTLHours)) ? Number(c.sessionTTLHours) : 6,
           });
           tvEnabled.value = !!c.showTv; // 导航项跟着配置立即变
           toast("配置已保存（探活设置立即生效）", "ok");
@@ -1199,7 +1213,6 @@
         const t = newToken.value.trim();
         if (!t) { toast("请输入新令牌", "warn"); return; }
         if (t.length < 6 || t.length > 64) { toast("令牌长度需在 6-64 位之间", "warn"); return; }
-        if (t === store.token) { toast("新令牌与当前令牌相同", "warn"); return; }
         if (!confirm("修改令牌后，其他已登录的浏览器需要重新登录。确定修改？")) return;
         try {
           const c = config.value;
@@ -1217,10 +1230,13 @@
             allowLoopbackFetch: !!c.allowLoopbackFetch,
             token: t, // 空 / "**" 后端都会保持原令牌，这里一定带新值
           });
-          store.token = t; // 当前会话直接切到新令牌，不用重新登录
+          // 后端改令牌时会清空全部会话（旧会话不依赖令牌，不清就等于换了个假密码），
+          // 所以当前会话也会立刻失效——必须拿新令牌重新换一次会话，否则下一个请求就 401。
+          const sess = await requestLogin(t);
+          store.token = sess.token || "";
           authRequired.value = true; // 已设置令牌，鉴权随即开启
           newToken.value = "";
-          toast("令牌已修改，立即生效", "ok");
+          toast("令牌已修改，当前会话已按新令牌续期", "ok");
         } catch (e) { toast(e.message, "error"); }
       }
       /* ---- 备份导出（弹窗展示，避免预览环境拦截下载） ---- */
@@ -1276,22 +1292,31 @@
       async function login() {
         const t = tokenInput.value.trim();
         if (authRequired.value && !t) { toast("请输入访问令牌（首次启动时打印在服务日志中）", "warn"); return; }
-        // 先写再校验：api() 从 store 取令牌，写错时要回滚，不能把无效令牌留在 Cookie 里
-        store.token = t;
+        // 用令牌换会话：服务端按配置的有效期签发，并下发 HttpOnly Cookie（/tv 靠它）
+        let r;
         try {
-          if (authRequired.value) await api("GET", "/api/config");
+          r = await requestLogin(t);
         } catch (e) {
-          store.token = "";
           toast(e.message || "令牌不正确", "error");
           return;
         }
+        store.token = r.token || "";
+        loginExpired.value = false;
+        tokenInput.value = "";
         needLogin.value = false;
+        const ttl = Number(r.ttlHours) || 0;
+        toast(ttl > 0 ? `登录成功，${ttl} 小时后需要重新登录` : "登录成功（永久有效，不会自动过期）", "ok");
         const to = nextTarget();
         if (to) { location.href = to; return; }
         boot(true);
       }
-      function logout() {
-        store.token = ""; // 同时清 localStorage 与 Cookie，/tv 随之失效
+      async function logout() {
+        // 注销要落到服务端：Cookie 是 HttpOnly，JS 删不掉，必须让后端 Set-Cookie 过期
+        try {
+          await fetch("/api/logout", { method: "POST", headers: { "X-Token": store.token } });
+        } catch (e) { /* 网络异常也照常清本地状态 */ }
+        store.token = "";
+        loginExpired.value = false;
         needLogin.value = true;
         toast("已退出登录", "info");
       }
@@ -1313,7 +1338,9 @@
         } catch (e) { authRequired.value = true; } // 探测失败按需要鉴权处理，宁可多要一次令牌
       }
       async function boot(force) {
-        syncTokenCookie(); // 老会话补齐 Cookie：/tv 认 Cookie，不补会被拦到登录页
+        // 老版本 localStorage 里存的是**原始访问令牌**（没有 s_ 前缀）。升级后必须作废：
+        // 它不受会话有效期约束，留着等于把「登录有效期」整个绕过去。清掉后走一次登录即可。
+        if (store.token && !isSessionToken(store.token)) store.token = "";
         await checkAuthMode();
         // 服务端刚把我们从受保护路径（/tv）踢回来时 URL 带 ?login=1，
         // 说明手上的令牌可能已失效：校验一次，别让"已登录"状态把登录框挡住。
@@ -1549,6 +1576,7 @@
         showAdd, openAddModal, knownUrls,
         fileRows, fileResult, handleFile, submitFileRows,
         config, subUrls, loadConfig, saveConfig, newToken, changeToken, authRequired, tvEnabled,
+        loginExpired,
         backupJson, openBackupModal, copyBackup, downloadBackup, importBackup,
         login, logout, openTv,
         scrapeSeeds, scrapeSeedsLoading, scrapeCandidates, scrapeCandidatesLoading,

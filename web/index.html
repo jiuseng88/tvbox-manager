@@ -13,7 +13,7 @@
   <div class="login-mask" v-if="needLogin">
     <div class="login-box">
       <div class="login-title">📺 TVBox 源维护系统</div>
-      <div class="login-sub">{{ authRequired ? '请输入后台访问令牌（首次启动时打印在服务日志中）' : '未设置访问令牌（无鉴权模式），可直接进入' }}</div>
+      <div class="login-sub">{{ loginExpired ? '登录已过期（或令牌已变更），请重新输入访问令牌' : (authRequired ? '请输入后台访问令牌（首次启动时打印在服务日志中）' : '未设置访问令牌（无鉴权模式），可直接进入') }}</div>
       <input type="password" v-model="tokenInput" :placeholder="authRequired ? '访问令牌' : '无需令牌，直接点进入'" @keyup.enter="login">
       <button class="btn primary block" @click="login">进入后台</button>
       <div class="muted" v-if="!authRequired" style="margin-top:8px">⚠️ 建议进入后在「设置 → 访问令牌」中设置一个令牌，改不改由你决定。</div>
@@ -817,6 +817,11 @@
             </div>
             <div class="form-row"><label>监听端口 <span class="muted">(重启生效)</span></label><input type="number" v-model.number="config.port"></div>
             <div class="form-row"><label>定时刮削同步（小时，0=关闭）<span class="muted">到点自动拉取种子进候选区，不自动入库；与「同步全部种子」同链路</span></label><input type="number" v-model.number="config.scrapeIntervalHours" min="0" max="8760"></div>
+            <div class="form-row">
+              <label>登录有效期（小时，0=永久）<span class="muted">默认 6，下次登录生效</span></label>
+              <input type="number" v-model.number="config.sessionTTLHours" min="0" max="8760">
+              <span class="muted" v-if="config.sessionTTLHours === 0" style="color:#d97706">永久有效，不会自动过期</span>
+            </div>
             <div class="form-row"><label>订阅路径 <span class="muted">(重启生效)</span></label><input v-model="config.subPath"></div>
             <div class="form-row"><label>开放看片页 <span class="muted">/tv 及 /tvapi/*</span></label>
               <switch-box :on="config.showTv" @toggle="config.showTv = !config.showTv"></switch-box>
