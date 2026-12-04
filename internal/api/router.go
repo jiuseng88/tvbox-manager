@@ -127,6 +127,11 @@ func (a *API) Router() http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/api/", a.auth(apiMux))
 
+	// 登录 / 登出：必须挂在鉴权树之外，否则「还没登录」就调不动登录接口。
+	// 精确路径比 "/api/" 子树更具体，ServeMux 会优先匹配这两个。
+	root.HandleFunc("POST /api/login", a.handleLogin)
+	root.HandleFunc("POST /api/logout", a.handleLogout)
+
 	// 对外订阅（无鉴权，/all 除外——单独挂到鉴权树内）
 	cfg := a.st.Config()
 	sub := cfg.SubPath
@@ -234,7 +239,7 @@ func (a *API) tvGuard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !tokenMatch(tokenFromRequest(r), cfg.Token) {
+		if !a.tokenOK(tokenFromRequest(r), cfg) {
 			if isPageRequest(r) {
 				// 带上原始地址，登录后跳回来
 				target := "/?login=1&next=" + url.QueryEscape(r.URL.RequestURI())
@@ -250,15 +255,16 @@ func (a *API) tvGuard(next http.Handler) http.Handler {
 
 func (a *API) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := a.st.Config().Token
+		cfg := a.st.Config()
 		// 未设置令牌 = 无鉴权模式（首次部署/内网临时开放）：
 		// /api/* 全部放行，前端会在登录页与设置页提示尽快设置令牌。
 		// 设置令牌后下一个请求立即恢复校验，无需重启。
-		if token == "" {
+		if cfg.Token == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !tokenMatch(tokenFromRequest(r), token) {
+		// 会话 ID（登录签发）或原始令牌都算凭据，具体判定见 tokenOK
+		if !a.tokenOK(tokenFromRequest(r), cfg) {
 			writeErr(w, http.StatusUnauthorized, 401, "unauthorized")
 			return
 		}

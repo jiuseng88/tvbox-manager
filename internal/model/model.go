@@ -188,6 +188,12 @@ type Config struct {
 	// 本地接口（如 http://127.0.0.1:9978/...）直接填成源，这类地址只在本机有意义，
 	// 故提供一个显式开关。开启后也只放行回环，内网网段仍然拦截。
 	AllowLoopbackFetch bool `json:"allowLoopbackFetch,omitempty"`
+	// SessionTTLHours 登录会话有效期（小时）：**0 = 永久有效**；默认 6。
+	// 只管「登录后签发的会话」；直接在 X-Token / ?token= 里用原始访问令牌调用接口的
+	// 自动化脚本不受影响（原始令牌等于最高权限，本来就不该靠它控过期）。
+	// 改动不追溯已签发的会话，只对之后的新登录生效；改令牌会立即清空全部会话。
+	// 注意：这里不能加 omitempty——0 是合法值（永久），省掉它就分不清「永久」和「没配过」。
+	SessionTTLHours int `json:"sessionTTLHours"`
 }
 
 // CheckProgress 探活任务进度
@@ -260,6 +266,8 @@ func DefaultConfig() Config {
 		ShowTV: true,
 		// 本机回环默认不放行（SSRF 防护优先）；需要在「设置」显式打开才能用 127.0.0.1 的本地源
 		AllowLoopbackFetch: false,
+		// 登录会话默认 6 小时后过期；设置页可改成其他时长，或填 0 = 永久
+		SessionTTLHours: 6,
 	}
 }
 

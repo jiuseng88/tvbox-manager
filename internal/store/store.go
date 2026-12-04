@@ -21,9 +21,11 @@ type Store struct {
 	mu          sync.RWMutex
 	dataFile    string
 	cfgFile     string
+	sessFile    string // 登录会话（data/sessions.json），与业务数据分开存
 	data        *model.Data
 	cfg         *model.Config
-	lastCreated time.Time // 见 nowStrictLocked：保证同进程内 CreatedAt 严格递增
+	sessions    map[string]*Session // 受 mu 保护
+	lastCreated time.Time           // 见 nowStrictLocked：保证同进程内 CreatedAt 严格递增
 }
 
 // nowStrictLocked 返回严格递增的时间戳（调用方需持写锁）。
@@ -92,10 +94,15 @@ func New(dataDir string) (*Store, error) {
 	s := &Store{
 		dataFile: filepath.Join(dataDir, "data.json"),
 		cfgFile:  filepath.Join(dataDir, "config.json"),
+		sessFile: sessionsFilePath(dataDir),
 		data:     &model.Data{Version: 1},
 		cfg:      nil,
 	}
 	if err := s.loadConfig(); err != nil {
+		return nil, err
+	}
+	// 会话文件读回并清理过期项：容器重启/升级后用户不必重新登录
+	if err := s.loadSessions(); err != nil {
 		return nil, err
 	}
 	if err := s.loadData(); err != nil {
@@ -256,6 +263,12 @@ func applyEnv(cfg *model.Config, present map[string]bool) {
 	addb("SHOW_TV", "showTv", func(c *model.Config, b bool) { c.ShowTV = b })
 	// 允许访问本机回环地址（本地 TVBox 内置接口这类源）；内网网段不受影响，始终拦截
 	addb("ALLOW_LOOPBACK_FETCH", "allowLoopbackFetch", func(c *model.Config, b bool) { c.AllowLoopbackFetch = b })
+	// 登录会话有效期（小时）：0 = 永久。只在 config.json 还没有该键时给初值
+	addi("SESSION_TTL_HOURS", "sessionTTLHours", func(c *model.Config, n int) {
+		if n >= 0 {
+			c.SessionTTLHours = n
+		}
+	})
 
 	if len(bindings) == 0 {
 		return
@@ -321,6 +334,10 @@ func sanitizeConfig(cfg *model.Config) {
 	}
 	if cfg.CheckConcurrency <= 0 || cfg.CheckConcurrency > 100 {
 		cfg.CheckConcurrency = 10
+	}
+	// 登录有效期：负数非法（0 是合法值 = 永久），回落到默认 6 小时
+	if cfg.SessionTTLHours < 0 {
+		cfg.SessionTTLHours = 6
 	}
 }
 
